@@ -1,0 +1,18 @@
+# ESP-IDF build files
+build/
+sdkconfig.old
+
+# STM32 build files
+Debug/
+Release/
+
+# IDE workspace files
+.metadata/
+
+# Python generated files
+__pycache__/
+*.pyc
+
+# Temporary files
+*.bak
+*.log
