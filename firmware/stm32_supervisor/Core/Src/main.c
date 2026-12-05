@@ -27,6 +27,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "phoenix_protocol.h"
+#include "phoenix_parser.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,6 +39,10 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define PHOENIX_RESPONSE_TIMEOUT_MS  500U
+#define PHOENIX_PING_INTERVAL_MS     2000U
+#define PHOENIX_MAX_RETRIES          2U
 
 /* USER CODE END PD */
 
@@ -57,7 +64,10 @@ void SystemClock_Config(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
+
 /* USER CODE BEGIN 0 */
+
+/* Debug logging through USART2 */
 
 static void phoenix_log(const char *message)
 {
@@ -69,7 +79,192 @@ static void phoenix_log(const char *message)
     );
 }
 
+/* Send binary packet through USART1 */
+
+static HAL_StatusTypeDef supervisor_send(
+    const phoenix_packet_t *packet
+)
+{
+    uint8_t frame[PHOENIX_MAX_FRAME];
+
+    size_t length = phoenix_encode(
+        packet,
+        frame,
+        sizeof(frame)
+    );
+
+    if (length == 0)
+    {
+        return HAL_ERROR;
+    }
+    return HAL_UART_Transmit(
+        &huart1,
+        frame,
+        (uint16_t)length,
+        100
+    );
+}
+
+/* Receive and validate matching PONG */
+
+static uint8_t supervisor_wait_pong(
+    uint8_t expected_sequence,
+    uint32_t start_time
+)
+{
+    phoenix_parser_t parser;
+    phoenix_packet_t response = {0};
+
+    phoenix_parser_reset(&parser);
+
+    while ((HAL_GetTick() - start_time) <
+           PHOENIX_RESPONSE_TIMEOUT_MS)
+    {
+        uint8_t byte;
+
+        HAL_StatusTypeDef result =
+            HAL_UART_Receive(
+                &huart1,
+                &byte,
+                1,
+                20
+            );
+
+        if (result == HAL_TIMEOUT)
+        {
+            /* Discard incomplete frame */
+
+            if (parser.used > 0)
+            {
+                phoenix_parser_reset(&parser);
+            }
+
+            continue;
+        }
+
+        if (result != HAL_OK)
+        {
+            return 0;
+        }
+
+        phoenix_parse_status_t status =
+            phoenix_parser_feed(
+                &parser,
+                byte,
+                &response
+            );
+
+        if (status == PHOENIX_PARSE_FRAME)
+        {
+            /* Validate response fields */
+
+            if (response.source ==
+                    PHOENIX_ESP32 &&
+
+                response.destination ==
+                    PHOENIX_STM32 &&
+
+                response.command ==
+                    PHOENIX_CMD_PONG &&
+
+                response.sequence ==
+                    expected_sequence &&
+
+                response.length == 0)
+            {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+/* Send PING with bounded retransmission */
+
+static uint8_t supervisor_ping(
+    uint8_t sequence
+)
+{
+    char log_buffer[128];
+
+    phoenix_packet_t request = {
+        .source = PHOENIX_STM32,
+        .destination = PHOENIX_ESP32,
+        .command = PHOENIX_CMD_PING,
+        .sequence = sequence,
+        .length = 0
+    };
+
+    for (uint8_t attempt = 0;
+         attempt <= PHOENIX_MAX_RETRIES;
+         attempt++)
+    {
+        snprintf(
+            log_buffer,
+            sizeof(log_buffer),
+            "[TX] PING | SEQ=%u | ATTEMPT=%u\r\n",
+            (unsigned)sequence,
+            (unsigned)(attempt + 1)
+        );
+
+        phoenix_log(log_buffer);
+
+        /* Clear stale UART data/error flags */
+
+        __HAL_UART_CLEAR_OREFLAG(&huart1);
+
+        uint32_t start_time = HAL_GetTick();
+
+        if (supervisor_send(&request) == HAL_OK)
+        {
+            if (supervisor_wait_pong(
+                    sequence, start_time))
+            {
+                uint32_t rtt =
+                    HAL_GetTick() - start_time;
+
+                snprintf(
+                    log_buffer,
+                    sizeof(log_buffer),
+                    "[RX] PONG | SEQ=%u | RTT=%lu ms\r\n",
+                    (unsigned)sequence,
+                    (unsigned long)rtt
+                );
+
+                phoenix_log(log_buffer);
+
+                phoenix_log(
+                    "[OK] CRC and sequence validated\r\n"
+                );
+
+                return 1;
+            }
+
+            phoenix_log(
+                "[WARN] Response timeout or invalid frame\r\n"
+            );
+        }
+        else
+        {
+            phoenix_log(
+                "[ERROR] Transmission failed\r\n"
+            );
+        }
+
+        if (attempt < PHOENIX_MAX_RETRIES)
+        {
+            phoenix_log("[RETRY] Retrying PING\r\n");
+
+            HAL_Delay(100);
+        }
+    }
+
+    return 0;
+}
+
 /* USER CODE END 0 */
+
 
 /**
   * @brief  The application entry point.
@@ -102,152 +297,69 @@ int main(void)
   MX_GPIO_Init();
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
+
   /* USER CODE BEGIN 2 */
 
-  uint8_t boot_msg[] =
-      "\r\nPROJECT PHOENIX v0.1\r\n"
-      "STM32 Supervisor Node\r\n"
-      "[OK] System initialized\r\n";
+  uint8_t sequence = 1;
 
-  HAL_UART_Transmit(
-      &huart2,
-      boot_msg,
-      sizeof(boot_msg) - 1,
-      HAL_MAX_DELAY
+  phoenix_log(
+      "\r\n==============================\r\n"
+      "PROJECT PHOENIX v0.2\r\n"
+      "STM32 Binary Supervisor\r\n"
+      "[OK] Binary protocol initialized\r\n"
+      "==============================\r\n"
   );
 
   /* USER CODE END 2 */
 
+
+
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+
   while (1)
   {
-    /* USER CODE END WHILE */
+      /* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
+      /* USER CODE BEGIN 3 */
 
-	  uint8_t ping[] = "PING\n";
+      if (supervisor_ping(sequence))
+      {
+          phoenix_log(
+              "[OK] ESP32 worker online\r\n"
+          );
 
-	  char response[32] = {0};
-	  char log_buffer[128];
+          HAL_GPIO_WritePin(
+              GPIOA,
+              GPIO_PIN_5,
+              GPIO_PIN_SET
+          );
+      }
+      else
+      {
+          phoenix_log(
+              "[ERROR] ESP32 worker offline\r\n"
+          );
 
-	  uint8_t byte;
-	  uint16_t index = 0;
-	  uint8_t complete = 0;
+          HAL_GPIO_WritePin(
+              GPIOA,
+              GPIO_PIN_5,
+              GPIO_PIN_RESET
+          );
+      }
 
-	  phoenix_log("[TX] PING\r\n");
+      sequence++;
 
-	  // Record transmission start time
-	  uint32_t start_time = HAL_GetTick();
+      phoenix_log(
+          "------------------------------\r\n"
+      );
 
-	  // Send PING to ESP32 through USART1
-	  HAL_StatusTypeDef tx_status = HAL_UART_Transmit(
-	      &huart1,
-	      ping,
-	      sizeof(ping) - 1,
-	      100
-	  );
-
-	  // Wait for ESP32 response
-	  if (tx_status == HAL_OK)
-	  {
-	      while ((HAL_GetTick() - start_time) < 500)
-	      {
-	          HAL_StatusTypeDef rx_status = HAL_UART_Receive(
-	              &huart1,
-	              &byte,
-	              1,
-	              20
-	          );
-
-	          if (rx_status == HAL_TIMEOUT)
-	          {
-	              continue;
-	          }
-
-	          if (rx_status != HAL_OK)
-	          {
-	              break;
-	          }
-
-	          if (byte == '\r')
-	          {
-	              continue;
-	          }
-
-	          if (byte == '\n')
-	          {
-	              complete = 1;
-	              break;
-	          }
-
-	          if (index >= sizeof(response) - 1)
-	          {
-	              break;
-	          }
-
-	          response[index++] = (char)byte;
-	      }
-	  }
-
-	  // Terminate the received string
-	  response[index] = '\0';
-
-	  // Calculate round-trip time
-	  uint32_t response_time = HAL_GetTick() - start_time;
-
-	  // Verify the received response
-	  if (complete && strcmp(response, "PONG") == 0)
-	  {
-	      snprintf(
-	          log_buffer,
-	          sizeof(log_buffer),
-	          "[RX] PONG | RTT: %lu ms\r\n",
-	          (unsigned long)response_time
-	      );
-
-	      phoenix_log(log_buffer);
-	      phoenix_log("[OK] ESP32 worker online\r\n");
-
-	      HAL_GPIO_WritePin(
-	          GPIOA,
-	          GPIO_PIN_5,
-	          GPIO_PIN_SET
-	      );
-	  }
-	  else
-	  {
-	      if (complete)
-	      {
-	          snprintf(
-	              log_buffer,
-	              sizeof(log_buffer),
-	              "[ERROR] Unexpected response: %s\r\n",
-	              response
-	          );
-
-	          phoenix_log(log_buffer);
-	      }
-	      else
-	      {
-	          phoenix_log("[ERROR] No valid response\r\n");
-	      }
-
-	      HAL_GPIO_WritePin(
-	          GPIOA,
-	          GPIO_PIN_5,
-	          GPIO_PIN_RESET
-	      );
-	  }
-
-	  phoenix_log("------------------------------\r\n");
-
-	  HAL_Delay(2000);
+      HAL_Delay(PHOENIX_PING_INTERVAL_MS);
   }
 
-
   /* USER CODE END 3 */
-}
+  }
+
 
 /**
   * @brief System Clock Configuration

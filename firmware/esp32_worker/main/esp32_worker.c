@@ -1,28 +1,31 @@
 
 #include <stdio.h>
 #include <stdint.h>
-#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_err.h"
 
-#define PHOENIX_UART       UART_NUM_2
-#define PHOENIX_TX_PIN     17
-#define PHOENIX_RX_PIN     16
-#define PHOENIX_BAUD_RATE  115200
+#include "phoenix_protocol.h"
+#include "phoenix_parser.h"
 
-#define RX_BUFFER_SIZE     1024
-#define CMD_BUFFER_SIZE    64
+#define WORKER_UART     UART_NUM_2
+#define WORKER_TX_PIN   17
+#define WORKER_RX_PIN   16
+#define WORKER_BAUD     115200
+#define UART_BUF_SIZE   1024
 
-static const char *TAG = "PHOENIX";
+static const char *TAG = "PHOENIX_WORKER";
 
-static void phoenix_uart_init(void)
+/* Initialize UART2 */
+
+static void worker_uart_init(void)
 {
     const uart_config_t config = {
-        .baud_rate = PHOENIX_BAUD_RATE,
+        .baud_rate = WORKER_BAUD,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
@@ -30,119 +33,214 @@ static void phoenix_uart_init(void)
         .source_clk = UART_SCLK_DEFAULT
     };
 
-    ESP_ERROR_CHECK(uart_driver_install(
-        PHOENIX_UART,
-        RX_BUFFER_SIZE,
-        0, 0, NULL, 0
-    ));
-
-    ESP_ERROR_CHECK(uart_param_config(
-        PHOENIX_UART, &config
-    ));
-
-    ESP_ERROR_CHECK(uart_set_pin(
-        PHOENIX_UART,
-        PHOENIX_TX_PIN,
-        PHOENIX_RX_PIN,
-        UART_PIN_NO_CHANGE,
-        UART_PIN_NO_CHANGE
-    ));
-
-    ESP_LOGI(TAG, "UART2 initialized");
-}
-
-static void send_response(const char *response)
-{
-    int sent = uart_write_bytes(
-        PHOENIX_UART,
-        response,
-        strlen(response)
+    ESP_ERROR_CHECK(
+        uart_driver_install(
+            WORKER_UART,
+            UART_BUF_SIZE,
+            0,
+            0,
+            NULL,
+            0
+        )
     );
 
-    ESP_LOGI(TAG, "TX: %s (%d bytes)",
-             response, sent);
+    ESP_ERROR_CHECK(
+        uart_param_config(
+            WORKER_UART,
+            &config
+        )
+    );
+
+    ESP_ERROR_CHECK(
+        uart_set_pin(
+            WORKER_UART,
+            WORKER_TX_PIN,
+            WORKER_RX_PIN,
+            UART_PIN_NO_CHANGE,
+            UART_PIN_NO_CHANGE
+        )
+    );
+
+    ESP_ERROR_CHECK(
+        uart_flush_input(WORKER_UART)
+    );
 }
 
-static const char *get_response(const char *cmd)
+/* Encode and transmit a binary packet */
+
+static void worker_send_packet(
+    const phoenix_packet_t *packet
+)
 {
-    if (strcmp(cmd, "PING") == 0)
-        return "PONG\n";
+    uint8_t frame[PHOENIX_MAX_FRAME];
 
-    if (strcmp(cmd, "STATUS") == 0)
-        return "READY\n";
+    size_t length = phoenix_encode(
+        packet,
+        frame,
+        sizeof(frame)
+    );
 
-    if (strcmp(cmd, "HELLO") == 0)
-        return "PHOENIX_ESP32\n";
+    if (length == 0)
+    {
+        ESP_LOGE(TAG, "Encoding failed");
+        return;
+    }
 
-    return "ERROR\n";
+    int written = uart_write_bytes(
+        WORKER_UART,
+        frame,
+        length
+    );
+
+    if (written != (int)length)
+    {
+        ESP_LOGE(TAG, "UART transmission failed");
+        return;
+    }
+
+    ESP_LOGI(
+        TAG,
+        "[TX] CMD=0x%02X SEQ=%u LEN=%u",
+        (unsigned)packet->command,
+        (unsigned)packet->sequence,
+        (unsigned)length
+    );
 }
 
-static void process_command(const char *cmd)
+/* Process a validated incoming packet */
+
+static void worker_process_packet(
+    const phoenix_packet_t *request
+)
 {
-    ESP_LOGI(TAG, "RX: %s", cmd);
+    /* Validate source and destination */
 
-    send_response(get_response(cmd));
+    if (request->destination != PHOENIX_ESP32 ||
+        request->source != PHOENIX_STM32)
+    {
+        ESP_LOGW(TAG, "Invalid device address");
+        return;
+    }
+
+    ESP_LOGI(
+        TAG,
+        "[RX] CMD=0x%02X SEQ=%u LEN=%u",
+        (unsigned)request->command,
+        (unsigned)request->sequence,
+        (unsigned)request->length
+    );
+
+    /* Respond to PING */
+
+    if (request->command == PHOENIX_CMD_PING &&
+        request->length == 0)
+    {
+        phoenix_packet_t response = {
+            .source = PHOENIX_ESP32,
+            .destination = request->source,
+            .command = PHOENIX_CMD_PONG,
+            .sequence = request->sequence,
+            .length = 0
+        };
+
+        worker_send_packet(&response);
+    }
+    else
+    {
+        ESP_LOGW(
+            TAG,
+            "Unsupported command or payload"
+        );
+    }
 }
+
+/* Application entry point */
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "PROJECT PHOENIX v0.1");
-    ESP_LOGI(TAG, "ESP32 Primary Worker Node");
+    ESP_LOGI(TAG, "========================");
+    ESP_LOGI(TAG, "PROJECT PHOENIX v0.2");
+    ESP_LOGI(TAG, "ESP32 Binary Worker");
+    ESP_LOGI(TAG, "========================");
 
-    phoenix_uart_init();
+    worker_uart_init();
 
-    char command[CMD_BUFFER_SIZE];
-    size_t index = 0;
-    uint8_t byte;
-    bool discard = false;
+    phoenix_parser_t parser;
 
-    ESP_LOGI(TAG, "Worker ready");
-    ESP_LOGI(TAG, "Waiting for supervisor commands");
+    phoenix_packet_t packet = {0};
+
+    phoenix_parser_reset(&parser);
+
+    ESP_LOGI(TAG, "[OK] UART2 initialized");
+    ESP_LOGI(TAG, "[OK] Binary protocol ready");
+    ESP_LOGI(TAG, "Waiting for supervisor...");
 
     while (1)
     {
+        uint8_t byte;
+
         int received = uart_read_bytes(
-            PHOENIX_UART,
+            WORKER_UART,
             &byte,
             1,
             pdMS_TO_TICKS(100)
         );
 
-        if (received <= 0)
-            continue;
+        /* Handle incomplete frame timeout */
 
-        if (byte == '\r')
-            continue;
-
-        if (byte == '\n')
+        if (received == 0)
         {
-            if (discard)
+            if (parser.used > 0)
             {
-                send_response("ERROR\n");
-            }
-            else if (index > 0)
-            {
-                command[index] = '\0';
-                process_command(command);
+                phoenix_parser_reset(&parser);
+
+                ESP_LOGW(
+                    TAG,
+                    "Partial frame timeout"
+                );
             }
 
-            index = 0;
-            discard = false;
+            continue;
         }
-        else if (!discard)
-        {
-            if (byte >= 32 && byte <= 126 &&
-                index < CMD_BUFFER_SIZE - 1)
-            {
-                command[index++] = (char)byte;
-            }
-            else
-            {
-                index = 0;
-                discard = true;
 
-                ESP_LOGW(TAG, "Invalid command");
-            }
+        /* Handle UART driver error */
+
+        if (received < 0)
+        {
+            phoenix_parser_reset(&parser);
+
+            ESP_LOGE(TAG, "UART read failed");
+
+            vTaskDelay(pdMS_TO_TICKS(10));
+
+            continue;
+        }
+
+        /* Feed byte into FSM */
+
+        phoenix_parse_status_t status =
+            phoenix_parser_feed(
+                &parser,
+                byte,
+                &packet
+            );
+
+        /* Process complete frame */
+
+        if (status == PHOENIX_PARSE_FRAME)
+        {
+            worker_process_packet(&packet);
+        }
+
+        /* Handle invalid frame */
+
+        else if (status == PHOENIX_PARSE_REJECTED)
+        {
+            ESP_LOGW(
+                TAG,
+                "[REJECTED] Error=%d",
+                (int)parser.last_error
+            );
         }
     }
 }
